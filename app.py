@@ -360,6 +360,20 @@ def draw_layer_names(ole):
     return out
 
 
+# DeLorme stores each line object's colour as RGB (COLORREF) right after a
+# "02 00 00 00 00 00" tag and before "03 00 00 00" in the line header.
+_LINE_COLOR = re.compile(rb"\x02\x00\x00\x00\x00\x00(....)\x03\x00\x00\x00")
+
+
+def line_colors(buf):
+    """Per-line KML colours (AABBGGRR) read from the line headers, in order."""
+    out = []
+    for m in _LINE_COLOR.finditer(buf):
+        r, g, b, _a = m.group(1)
+        out.append("ff%02x%02x%02x" % (b, g, r))
+    return out
+
+
 # --------------------------------------------------------------------------
 # Stream -> layer classification
 # --------------------------------------------------------------------------
@@ -629,12 +643,17 @@ def _point_placemark(name, lon, lat, style_id):
     )
 
 
-def _line_placemark(idx, verts, style_id):
+def _line_placemark(idx, verts, style_id=None, color=None):
     coords = " ".join("%.7f,%.7f,0" % (lo, la) for lo, la in verts)
+    if color:
+        style = ("\t\t\t\t<Style><LineStyle><color>" + color +
+                 "</color><width>3</width></LineStyle></Style>\n")
+    else:
+        style = "\t\t\t\t<styleUrl>#" + style_id + "</styleUrl>\n"
     return (
         "\t\t\t<Placemark>\n"
         "\t\t\t\t<name>Line " + str(idx) + "</name>\n"
-        "\t\t\t\t<styleUrl>#" + style_id + "</styleUrl>\n"
+        + style +
         "\t\t\t\t<LineString>\n"
         "\t\t\t\t\t<tessellate>1</tessellate>\n"
         "\t\t\t\t\t<coordinates>" + coords + "</coordinates>\n"
@@ -724,10 +743,14 @@ def build_kml(doc_name, agms, access, centerline, notes, redx, include_logo=True
         P.append(_line_placemark(i, verts, "access_line"))
     P.append("\t</Folder>\n")
 
-    # Centerline (red)
+    # Centerline (keeps each line's own colour from the DMT)
     P.append("\t<Folder>\n\t\t<name>Centerline</name>\n")
-    for i, verts in enumerate(centerline, 1):
-        P.append(_line_placemark(i, verts, "centerline_line"))
+    for i, item in enumerate(centerline, 1):
+        if isinstance(item, tuple):
+            verts, color = item
+        else:
+            verts, color = item, _CENTERLINE_COLOR
+        P.append(_line_placemark(i, verts, color=color))
     P.append("\t</Folder>\n")
 
     # Notes: map-note text + red X
@@ -774,7 +797,12 @@ def convert_dmt_bytes(dmt_bytes, doc_name="DMT_Export", logo_png=None, seed_symb
         if layer == "access":
             access += parse_lines_layer(buf, region)
         elif layer == "centerline":
-            centerline += parse_lines_layer(buf, region)
+            lines = parse_lines_layer(buf, region)
+            cols = line_colors(buf)
+            if len(cols) == len(lines):
+                centerline += list(zip(lines, cols))
+            else:
+                centerline += [(l, _CENTERLINE_COLOR) for l in lines]
         elif layer == "line":
             lines = parse_lines_layer(buf, region)
             ambiguous_lines.append((sum(len(l) for l in lines), lines))
@@ -791,7 +819,7 @@ def convert_dmt_bytes(dmt_bytes, doc_name="DMT_Export", logo_png=None, seed_symb
             if i == 0 and not access:
                 access += lines
             else:
-                centerline += lines
+                centerline += [(l, _CENTERLINE_COLOR) for l in lines]
 
     kml = build_kml(doc_name, agms, access, centerline, notes, redx,
                     include_logo=logo_png is not None)
