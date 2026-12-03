@@ -266,6 +266,100 @@ def parse_lines(buf):
     return lines
 
 
+_LINE_OBJ_MARKER = re.compile(rb"\x00\x00\x41")
+
+
+def _marker_lines(buf, in_region):
+    """Parse polylines from the newer DeLorme object format, where each vertex
+    is a rich object with the coordinate at a fixed offset before its
+    '..00 00 41' marker. The offset is detected per-layer; vertices are split
+    into separate lines on large coordinate jumps."""
+    import math
+    markers = [m.start() for m in _LINE_OBJ_MARKER.finditer(buf)]
+    if not markers:
+        return []
+    offs = {}
+    for ms in markers:
+        for k in range(8, 200):
+            p = ms - k
+            if p < 0:
+                break
+            try:
+                lo = _dec_lon(struct.unpack("<i", buf[p:p + 4])[0])
+                la = _dec_lat(struct.unpack("<i", buf[p + 4:p + 8])[0])
+            except struct.error:
+                break
+            if in_region(lo, la):
+                offs[k] = offs.get(k, 0) + 1
+                break
+    if not offs:
+        return []
+    best = max(offs, key=lambda k: offs[k])
+    pts = []
+    for ms in markers:
+        p = ms - best
+        if p < 0:
+            continue
+        try:
+            lo = _dec_lon(struct.unpack("<i", buf[p:p + 4])[0])
+            la = _dec_lat(struct.unpack("<i", buf[p + 4:p + 8])[0])
+        except struct.error:
+            continue
+        if in_region(lo, la):
+            pts.append((lo, la))
+    lines = []
+    cur = []
+    for p in pts:
+        if cur and math.hypot(p[0] - cur[-1][0], p[1] - cur[-1][1]) > 0.1:
+            if len(cur) >= 2:
+                lines.append(cur)
+            cur = []
+        cur.append(p)
+    if len(cur) >= 2:
+        lines.append(cur)
+    return lines
+
+
+def parse_lines_layer(buf, region=None):
+    """Robustly parse a line layer, handling both the classic 16-byte-vertex
+    format and the newer rich-object format. Keeps whichever yields more
+    coordinates inside the job region (derived from the AGM layer)."""
+    def in_region(lo, la):
+        if not _valid(lo, la):
+            return False
+        if region:
+            return region[0] <= lo <= region[1] and region[2] <= la <= region[3]
+        return True
+    a = [[v for v in ln if in_region(*v)] for ln in parse_lines(buf)]
+    a = [ln for ln in a if len(ln) >= 2]
+    a_cnt = sum(len(ln) for ln in a)
+    b = _marker_lines(buf, in_region)
+    b_cnt = sum(len(ln) for ln in b)
+    return a if a_cnt >= b_cnt else b
+
+
+_APP_STREAMS = {
+    "annotate.filenames", "annotate.activefilenames", "delormeautonavfiles",
+    "map2dstate", "map2dstate2", "prefcurrentsettings", "pageinfo",
+    "objectcount", "map2dmeasuretool", "xdata.filenames",
+}
+
+
+def draw_layer_names(ole):
+    """Real DeLorme draw layers: skip app-state streams and embedded databases
+    (e.g. 'Dataset0', which is a Microsoft Jet DB). Stream names can be
+    truncated to 31 chars, so this does not rely on Annotate.Filenames."""
+    out = []
+    for nm, sz in ole.stream_names():
+        if sz < 200 or nm.lower() in _APP_STREAMS:
+            continue
+        buf = ole.get(nm)
+        if buf and b"Standard Jet DB" in buf[:64]:
+            continue  # embedded Access/Jet database, not a draw layer
+        out.append(nm)
+    return out
+
+
 # --------------------------------------------------------------------------
 # Stream -> layer classification
 # --------------------------------------------------------------------------
@@ -651,34 +745,46 @@ def build_kml(doc_name, agms, access, centerline, notes, redx, include_logo=True
 def convert_dmt_bytes(dmt_bytes, doc_name="DMT_Export", logo_png=None, seed_symbols=None):
     ole = OLEFile(dmt_bytes)
     agms, access, centerline, notes, redx = [], [], [], [], []
-    ambiguous_lines = []   # (vertex_count, [lines]) for layers with no name hint
 
-    for name, size in ole.stream_names():
-        if size < 16:
-            continue
+    # Only real draw layers (skip embedded DBs / app-state streams)
+    names = draw_layer_names(ole)
+    if not names:
+        names = [nm for nm, sz in ole.stream_names() if sz >= 16]
+    layers = []
+    for name in names:
         buf = ole.get(name)
-        if not buf:
-            continue
-        layer = classify_stream(name, buf)
+        if buf:
+            layers.append((name, classify_stream(name, buf), buf))
+
+    # Pass 1: AGMs (also fixes the job's coordinate region for line parsing)
+    for name, layer, buf in layers:
         if layer == "agm":
             agms += assign_agm_kinds(parse_points(buf), seed_symbols,
                                      read_legend_kinds(buf), read_symbol_guid_map(buf))
-        elif layer == "access":
-            access += parse_lines(buf)
+    if agms:
+        los = [p["lon"] for p in agms]
+        las = [p["lat"] for p in agms]
+        region = (min(los) - 3, max(los) + 3, min(las) - 3, max(las) + 3)
+    else:
+        region = None
+
+    # Pass 2: lines and notes
+    ambiguous_lines = []
+    for name, layer, buf in layers:
+        if layer == "access":
+            access += parse_lines_layer(buf, region)
         elif layer == "centerline":
-            centerline += parse_lines(buf)
+            centerline += parse_lines_layer(buf, region)
         elif layer == "line":
-            lines = parse_lines(buf)
+            lines = parse_lines_layer(buf, region)
             ambiguous_lines.append((sum(len(l) for l in lines), lines))
         elif layer == "notes":
             notes += parse_text_notes(buf)
-            # symbol points in the Notes layer are red X "Do Not Enter" markers
             for p in parse_points(buf):
                 if p.get("guidbyte") not in _GLOBAL_GUID_KIND:
                     redx.append(p)
 
-    # Resolve unnamed line layers: the longest winding line is the Access drive,
-    # any others are Centerline (per the rule "access is the longer line").
+    # Resolve unnamed line layers: longest winding line = Access, rest Centerline.
     if ambiguous_lines:
         ambiguous_lines.sort(key=lambda x: -x[0])
         for i, (_, lines) in enumerate(ambiguous_lines):
